@@ -13,6 +13,8 @@ jobs:
           distribution: temurin
           java-version: 17
       - run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
+      - name: Install CMake 3.31.6
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "cmake;3.31.6"
       - name: Build debug APK
         working-directory: examples/llama.android
         run: |
