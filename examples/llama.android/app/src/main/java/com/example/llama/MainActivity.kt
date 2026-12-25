@@ -1,8 +1,12 @@
 package com.example.llama
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import android.view.View
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
@@ -20,9 +24,13 @@ import com.arm.aichat.gguf.GgufMetadataReader
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -46,6 +54,9 @@ class MainActivity : AppCompatActivity() {
     private val lastAssistantMsg = StringBuilder()
     private val messageAdapter = MessageAdapter(messages)
 
+    private val prefs by lazy { getSharedPreferences("happy", Context.MODE_PRIVATE) }
+    private val chatFile by lazy { File(filesDir, "chat.json") }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -61,21 +72,105 @@ class MainActivity : AppCompatActivity() {
         userInputEt = findViewById(R.id.user_input)
         userActionFab = findViewById(R.id.fab)
 
-        // Arm AI Chat initialization
-        lifecycleScope.launch(Dispatchers.Default) {
-            engine = AiChat.getInferenceEngine(applicationContext)
+        loadChat()
+        enableCopy()
+
+        // Wait until we know whether a saved model exists
+        userActionFab.isEnabled = false
+        lifecycleScope.launch {
+            engine = withContext(Dispatchers.Default) {
+                AiChat.getInferenceEngine(applicationContext)
+            }
+            restoreModel()
         }
 
         // Upon CTA button tapped
         userActionFab.setOnClickListener {
             if (isModelReady) {
-                // If model is ready, validate input and send to engine
                 handleUserInput()
             } else {
-                // Otherwise, prompt user to select a GGUF metadata on the device
                 getContent.launch(arrayOf("*/*"))
             }
         }
+    }
+
+    /** Long-press any message to copy it */
+    private fun enableCopy() {
+        messagesRv.addOnChildAttachStateChangeListener(
+            object : RecyclerView.OnChildAttachStateChangeListener {
+                override fun onChildViewAttachedToWindow(view: View) {
+                    view.setOnLongClickListener {
+                        messages.getOrNull(messagesRv.getChildAdapterPosition(it))?.let { msg ->
+                            val clipboard =
+                                getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("message", msg.content))
+                            Toast.makeText(this@MainActivity, "Copied", Toast.LENGTH_SHORT).show()
+                        }
+                        true
+                    }
+                }
+
+                override fun onChildViewDetachedFromWindow(view: View) {}
+            })
+    }
+
+    private fun saveChat() {
+        val array = JSONArray()
+        messages.forEach {
+            array.put(JSONObject().put("id", it.id).put("content", it.content).put("isUser", it.isUser))
+        }
+        val tmp = File(filesDir, "chat.tmp")
+        tmp.writeText(array.toString())
+        tmp.renameTo(chatFile)
+    }
+
+    private fun loadChat() {
+        if (!chatFile.exists()) return
+        runCatching {
+            val array = JSONArray(chatFile.readText())
+            for (i in 0 until array.length()) {
+                val o = array.getJSONObject(i)
+                messages.add(Message(o.getString("id"), o.getString("content"), o.getBoolean("isUser")))
+            }
+            messageAdapter.notifyDataSetChanged()
+        }.onFailure { Log.e(TAG, "Could not load chat", it) }
+    }
+
+    /** Load the last used model without asking again */
+    private suspend fun restoreModel() {
+        val state = engine.state.first {
+            it is InferenceEngine.State.Initialized ||
+                it is InferenceEngine.State.ModelReady ||
+                it is InferenceEngine.State.Error
+        }
+        if (state is InferenceEngine.State.ModelReady) {
+            showReady()
+            return
+        }
+        val name = prefs.getString(KEY_MODEL, null)
+        val file = name?.let { File(ensureModelsDirectory(), it) }
+        if (name != null && file != null && file.exists()) {
+            try {
+                loadModel(name, file)
+                showReady()
+                return
+            } catch (e: Exception) {
+                Log.e(TAG, "Saved model failed to load", e)
+                prefs.edit().remove(KEY_MODEL).apply()
+                file.delete()
+                engine.cleanUp()
+                userInputEt.hint = "Pick the model again"
+            }
+        }
+        userActionFab.isEnabled = true
+    }
+
+    private fun showReady() {
+        isModelReady = true
+        userInputEt.hint = "Type and send a message!"
+        userInputEt.isEnabled = true
+        userActionFab.setImageResource(R.drawable.outline_send_24)
+        userActionFab.isEnabled = true
     }
 
     private val getContent = registerForActivityResult(
@@ -89,37 +184,27 @@ class MainActivity : AppCompatActivity() {
      * Handles the file Uri from [getContent] result
      */
     private fun handleSelectedModel(uri: Uri) {
-        // Update UI states
         userActionFab.isEnabled = false
         userInputEt.hint = "Parsing GGUF..."
         ggufTv.text = "Parsing metadata from selected file \n$uri"
 
         lifecycleScope.launch(Dispatchers.IO) {
-            // Parse GGUF metadata
             Log.i(TAG, "Parsing GGUF metadata...")
             contentResolver.openInputStream(uri)?.use {
                 GgufMetadataReader.create().readStructuredMetadata(it)
             }?.let { metadata ->
-                // Update UI to show GGUF metadata to user
                 Log.i(TAG, "GGUF parsed: \n$metadata")
                 withContext(Dispatchers.Main) {
                     ggufTv.text = metadata.toString()
                 }
 
-                // Ensure the model file is available
                 val modelName = metadata.filename() + FILE_EXTENSION_GGUF
                 contentResolver.openInputStream(uri)?.use { input ->
                     ensureModelFile(modelName, input)
                 }?.let { modelFile ->
                     loadModel(modelName, modelFile)
-
-                    withContext(Dispatchers.Main) {
-                        isModelReady = true
-                        userInputEt.hint = "Type and send a message!"
-                        userInputEt.isEnabled = true
-                        userActionFab.setImageResource(R.drawable.outline_send_24)
-                        userActionFab.isEnabled = true
-                    }
+                    prefs.edit().putString(KEY_MODEL, modelName).apply()
+                    withContext(Dispatchers.Main) { showReady() }
                 }
             }
         }
@@ -131,14 +216,15 @@ class MainActivity : AppCompatActivity() {
     private suspend fun ensureModelFile(modelName: String, input: InputStream) =
         withContext(Dispatchers.IO) {
             File(ensureModelsDirectory(), modelName).also { file ->
-                // Copy the file into local storage if not yet done
                 if (!file.exists()) {
                     Log.i(TAG, "Start copying file to $modelName")
                     withContext(Dispatchers.Main) {
                         userInputEt.hint = "Copying file..."
                     }
-
-                    FileOutputStream(file).use { input.copyTo(it) }
+                    // Copy to a temp file so a half-finished copy is never used
+                    val tmp = File(file.path + ".tmp")
+                    FileOutputStream(tmp).use { input.copyTo(it) }
+                    check(tmp.renameTo(file)) { "Could not save model" }
                     Log.i(TAG, "Finished copying file to $modelName")
                 } else {
                     Log.i(TAG, "File already exists $modelName")
@@ -170,15 +256,17 @@ class MainActivity : AppCompatActivity() {
                 userInputEt.isEnabled = false
                 userActionFab.isEnabled = false
 
-                // Update message states
                 messages.add(Message(UUID.randomUUID().toString(), userMsg, true))
                 lastAssistantMsg.clear()
                 messages.add(Message(UUID.randomUUID().toString(), lastAssistantMsg.toString(), false))
+                messageAdapter.notifyItemRangeInserted(messages.size - 2, 2)
+                saveChat()
 
                 generationJob = lifecycleScope.launch(Dispatchers.Default) {
                     engine.sendUserPrompt(userMsg)
                         .onCompletion {
-                            withContext(Dispatchers.Main) {
+                            withContext(NonCancellable + Dispatchers.Main) {
+                                saveChat()
                                 userInputEt.isEnabled = true
                                 userActionFab.isEnabled = true
                             }
@@ -200,29 +288,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Run a benchmark with the model file
-     */
-    @Deprecated("This benchmark doesn't accurately indicate GUI performance expected by app developers")
-    private suspend fun runBenchmark(modelName: String, modelFile: File) =
-        withContext(Dispatchers.Default) {
-            Log.i(TAG, "Starts benchmarking $modelName")
-            withContext(Dispatchers.Main) {
-                userInputEt.hint = "Running benchmark..."
-            }
-            engine.bench(
-                pp=BENCH_PROMPT_PROCESSING_TOKENS,
-                tg=BENCH_TOKEN_GENERATION_TOKENS,
-                pl=BENCH_SEQUENCE,
-                nr=BENCH_REPETITION
-            ).let { result ->
-                messages.add(Message(UUID.randomUUID().toString(), result, false))
-                withContext(Dispatchers.Main) {
-                    messageAdapter.notifyItemChanged(messages.size - 1)
-                }
-            }
-        }
-
-    /**
      * Create the `models` directory if not exist.
      */
     private fun ensureModelsDirectory() =
@@ -233,24 +298,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         generationJob?.cancel()
+        saveChat()
         super.onStop()
     }
 
-    override fun onDestroy() {
-        engine.destroy()
-        super.onDestroy()
-    }
+    // The engine is not destroyed here, so it survives the screen being recreated
 
     companion object {
         private val TAG = MainActivity::class.java.simpleName
 
         private const val DIRECTORY_MODELS = "models"
         private const val FILE_EXTENSION_GGUF = ".gguf"
-
-        private const val BENCH_PROMPT_PROCESSING_TOKENS = 512
-        private const val BENCH_TOKEN_GENERATION_TOKENS = 128
-        private const val BENCH_SEQUENCE = 1
-        private const val BENCH_REPETITION = 3
+        private const val KEY_MODEL = "model_name"
     }
 }
 
