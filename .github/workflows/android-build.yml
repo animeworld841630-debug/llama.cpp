@@ -12,6 +12,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
       - name: Build debug APK
         working-directory: examples/llama.android
         run: |
