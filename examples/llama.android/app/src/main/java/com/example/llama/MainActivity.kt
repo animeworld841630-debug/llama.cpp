@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
 import android.util.Log
 import android.view.View
 import android.widget.EditText
@@ -333,9 +334,30 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
+     * Phone control: run "next" (swipe up) or "back" after 5 seconds
+     */
+    private fun runCommand(command: String) {
+        val service = HappyControlService.instance
+        if (service == null) {
+            Toast.makeText(this, "Turn on Happy AI in Accessibility", Toast.LENGTH_LONG).show()
+            return
+        }
+        userInputEt.text = null
+        Toast.makeText(this, "Doing it in 5 seconds", Toast.LENGTH_SHORT).show()
+        Handler(mainLooper).postDelayed({
+            if (command == "next") service.swipeUp() else service.goBack()
+        }, 5000)
+    }
+
+    /**
      * Validate and send the user message into [InferenceEngine]
      */
     private fun handleUserInput() {
+        val command = userInputEt.text.toString().trim().lowercase()
+        if (command == "next" || command == "back") {
+            runCommand(command)
+            return
+        }
         userInputEt.text.toString().also { userMsg ->
             if (userMsg.isEmpty()) {
                 Toast.makeText(this, "Input message is empty!", Toast.LENGTH_SHORT).show()
@@ -408,7 +430,7 @@ class MainActivity : AppCompatActivity() {
         private const val FILE_EXTENSION_GGUF = ".gguf"
         private const val KEY_MODEL = "model_name"
 
-        private const val SYSTEM_PROMPT = "You are Happy, a smart, calm personal assistant like Jarvis. You are friendly and a little witty. You love anime. Keep answers short, one to three sentences."
+        private const val SYSTEM_PROMPT = "You are Happy, a calm, witty assistant like Jarvis. Always call the user sir. You love anime. Keep answers to one to three sentences."
     }
 }
 
