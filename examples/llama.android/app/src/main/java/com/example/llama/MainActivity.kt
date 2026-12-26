@@ -324,7 +324,10 @@ class MainActivity : AppCompatActivity() {
             }
             unload()
             engine.loadModel(modelFile.path)
-            engine.setSystemPrompt(SYSTEM_PROMPT)
+            // Gemma has no system role, so skip the personality prompt for it
+            if (!modelFile.name.contains("gemma", ignoreCase = true)) {
+                engine.setSystemPrompt(SYSTEM_PROMPT)
+            }
         }
 
     /**
@@ -382,13 +385,9 @@ class MainActivity : AppCompatActivity() {
         }
 
     override fun onStop() {
-        orb.setSpeaking(false)
-        generationJob?.cancel()
         saveChat()
         super.onStop()
     }
-
-    // The engine is not destroyed here, so it survives the screen being recreated
 
     companion object {
         private val TAG = MainActivity::class.java.simpleName
@@ -398,9 +397,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_MODEL = "model_name"
 
         private const val SYSTEM_PROMPT =
-            "You are Happy, a smart, calm personal assistant like Jarvis. " +
-            "You are friendly and a little witty. You love anime. " +
-            "Keep answers short, one to three sentences."
+            "You are Happy, a smart, calm personal assistant like Jarvis. " "You are friendly and a little witty. You love anime. " "Keep answers short, one to three sentences."
     }
 }
 
