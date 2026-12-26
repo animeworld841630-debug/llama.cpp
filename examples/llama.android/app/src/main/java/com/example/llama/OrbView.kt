@@ -1,6 +1,5 @@
 package com.example.llama
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -8,7 +7,6 @@ import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
-import android.view.animation.LinearInterpolator
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -33,42 +31,33 @@ class OrbView @JvmOverloads constructor(
     }
 
     private var angle = 0f
-    private var spinSpeed = 0.4f
     private var energy = 0.25f
     private var pulse = 0f
     private var speaking = false
-    private var frame = 0
 
-    private val spinner = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 16
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener {
-            angle = (angle + spinSpeed) % 360f
-            if (speaking) {
-                pulse += 0.12f
-                energy += (1f - energy) * 0.08f
-                spinSpeed += (3.2f - spinSpeed) * 0.05f
-            } else {
-                energy += (0.25f - energy) * 0.05f
-                spinSpeed += (0.4f - spinSpeed) * 0.05f
-                pulse *= 0.95f
-            }
-            if (++frame % 3 == 0) invalidate()
+    private val ticker = object : Runnable {
+        override fun run() {
+            angle = (angle + 6f) % 1800f
+            pulse += 0.24f
+            energy = 1f
+            invalidate()
+            if (speaking) postDelayed(this, 33)
         }
     }
 
     fun setSpeaking(value: Boolean) {
         speaking = value
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        spinner.start()
+        removeCallbacks(ticker)
+        if (value) {
+            post(ticker)
+        } else {
+            energy = 0.25f
+            invalidate()
+        }
     }
 
     override fun onDetachedFromWindow() {
-        spinner.cancel()
+        removeCallbacks(ticker)
         super.onDetachedFromWindow()
     }
 
