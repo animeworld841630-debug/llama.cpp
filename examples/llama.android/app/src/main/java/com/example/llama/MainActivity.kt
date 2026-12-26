@@ -1,141 +1,347 @@
 package com.example.llama
 
-import android.animation.ValueAnimator
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.RadialGradient
-import android.graphics.Shader
-import android.util.AttributeSet
+import android.net.Uri
+import android.os.Bundle
+import android.util.Log
 import android.view.View
-import android.view.animation.LinearInterpolator
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import android.widget.EditText
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.addCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.arm.aichat.AiChat
+import com.arm.aichat.InferenceEngine
+import com.arm.aichat.gguf.GgufMetadata
+import com.arm.aichat.gguf.GgufMetadataReader
+import com.google.android.material.floatingactionbutton.FloatingActionButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.UUID
 
-class OrbView @JvmOverloads constructor(
-    context: Context,
-    attrs: AttributeSet? = null
-) : View(context, attrs) {
+class MainActivity : AppCompatActivity() {
 
-    private val cyan = 0xFF00E5FF.toInt()
+    // Android views
+    private lateinit var ggufTv: TextView
+    private lateinit var messagesRv: RecyclerView
+    private lateinit var userInputEt: EditText
+    private lateinit var userActionFab: FloatingActionButton
+    private lateinit var orb: OrbView
 
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = cyan
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = cyan
-        strokeWidth = 3f
-    }
+    // Arm AI Chat inference engine
+    private lateinit var engine: InferenceEngine
+    private var generationJob: Job? = null
 
-    private var angle = 0f
-    private var spinSpeed = 0.4f
-    private var energy = 0.25f
-    private var pulse = 0f
-    private var speaking = false
-    private var frame = 0
+    // Conversation states
+    private var isModelReady = false
+    private val messages = mutableListOf<Message>()
+    private val lastAssistantMsg = StringBuilder()
+    private val messageAdapter = MessageAdapter(messages)
 
-    private val spinner = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 16
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener {
-            angle = (angle + spinSpeed) % 360f
-            if (speaking) {
-                pulse += 0.12f
-                energy += (1f - energy) * 0.08f
-                spinSpeed += (3.2f - spinSpeed) * 0.05f
-            } else {
-                energy += (0.25f - energy) * 0.05f
-                spinSpeed += (0.4f - spinSpeed) * 0.05f
-                pulse *= 0.95f
+    private val prefs by lazy { getSharedPreferences("happy", Context.MODE_PRIVATE) }
+    private val chatFile by lazy { File(filesDir, "chat.json") }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContentView(R.layout.activity_main)
+        // View model boilerplate and state management is out of this basic sample's scope
+        onBackPressedDispatcher.addCallback { Log.w(TAG, "Ignore back press for simplicity") }
+
+        // Find views
+        ggufTv = findViewById(R.id.gguf)
+        messagesRv = findViewById(R.id.messages)
+        messagesRv.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
+        messagesRv.adapter = messageAdapter
+        userInputEt = findViewById(R.id.user_input)
+        userActionFab = findViewById(R.id.fab)
+        orb = findViewById(R.id.orb)
+
+        loadChat()
+        enableCopy()
+
+        // Wait until we know whether a saved model exists
+        userActionFab.isEnabled = false
+        lifecycleScope.launch {
+            engine = withContext(Dispatchers.Default) {
+                AiChat.getInferenceEngine(applicationContext)
             }
-            if (++frame % 3 == 0) invalidate()
+            restoreModel()
+        }
+
+        // Upon CTA button tapped
+        userActionFab.setOnClickListener {
+            if (isModelReady) {
+                handleUserInput()
+            } else {
+                getContent.launch(arrayOf("*/*"))
+            }
         }
     }
 
-    fun setSpeaking(value: Boolean) {
-        speaking = value
+    /** Long-press any message to copy it */
+    private fun enableCopy() {
+        messagesRv.addOnChildAttachStateChangeListener(
+            object : RecyclerView.OnChildAttachStateChangeListener {
+                override fun onChildViewAttachedToWindow(view: View) {
+                    view.setOnLongClickListener {
+                        messages.getOrNull(messagesRv.getChildAdapterPosition(it))?.let { msg ->
+                            val clipboard =
+                                getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("message", msg.content))
+                            Toast.makeText(this@MainActivity, "Copied", Toast.LENGTH_SHORT).show()
+                        }
+                        true
+                    }
+                }
+
+                override fun onChildViewDetachedFromWindow(view: View) {}
+            })
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        spinner.start()
-    }
-
-    override fun onDetachedFromWindow() {
-        spinner.cancel()
-        super.onDetachedFromWindow()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val base = minOf(width, height) / 2f * 0.82f
-        val breathe = 1f + (if (speaking) sin(pulse) * 0.07f else 0f)
-        val r = base * breathe
-
-        corePaint.shader = RadialGradient(
-            cx, cy, r * 1.25f,
-            intArrayOf(
-                (cyan and 0x00FFFFFF) or ((energy * 150).toInt() shl 24),
-                (cyan and 0x00FFFFFF)
-            ),
-            floatArrayOf(0.35f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, r * 1.25f, corePaint)
-
-        corePaint.shader = RadialGradient(
-            cx, cy, r * 0.45f,
-            intArrayOf(
-                0xFFFFFFFF.toInt(),
-                (cyan and 0x00FFFFFF) or ((energy * 255).toInt() shl 24)
-            ),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, r * 0.45f, corePaint)
-        corePaint.shader = null
-
-        val alpha = (90 + energy * 165).toInt().coerceIn(0, 255)
-
-        ringPaint.alpha = alpha
-        ringPaint.strokeWidth = 4f
-        canvas.drawCircle(cx, cy, r, ringPaint)
-
-        ringPaint.strokeWidth = 8f
-        canvas.save()
-        canvas.rotate(angle, cx, cy)
-        canvas.drawArc(cx - r * 0.82f, cy - r * 0.82f, cx + r * 0.82f, cy + r * 0.82f, 0f, 80f, false, ringPaint)
-        canvas.drawArc(cx - r * 0.82f, cy - r * 0.82f, cx + r * 0.82f, cy + r * 0.82f, 180f, 80f, false, ringPaint)
-        canvas.restore()
-
-        ringPaint.strokeWidth = 5f
-        canvas.save()
-        canvas.rotate(-angle * 1.6f, cx, cy)
-        canvas.drawArc(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f, 40f, 110f, false, ringPaint)
-        canvas.drawArc(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f, 220f, 110f, false, ringPaint)
-        canvas.restore()
-
-        tickPaint.alpha = alpha
-        canvas.save()
-        canvas.rotate(angle * 0.5f, cx, cy)
-        for (i in 0 until 60) {
-            val a = i * 6 * PI / 180
-            val len = if (i % 5 == 0) r * 0.07f else r * 0.035f
-            canvas.drawLine(
-                cx + cos(a).toFloat() * (r * 0.94f - len),
-                cy + sin(a).toFloat() * (r * 0.94f - len),
-                cx + cos(a).toFloat() * r * 0.94f,
-                cy + sin(a).toFloat() * r * 0.94f,
-                tickPaint
-            )
+    private fun saveChat() {
+        val array = JSONArray()
+        messages.forEach {
+            array.put(JSONObject().put("id", it.id).put("content", it.content).put("isUser", it.isUser))
         }
-        canvas.restore()
+        val tmp = File(filesDir, "chat.tmp")
+        tmp.writeText(array.toString())
+        tmp.renameTo(chatFile)
+    }
+
+    private fun loadChat() {
+        if (!chatFile.exists()) return
+        runCatching {
+            val array = JSONArray(chatFile.readText())
+            for (i in 0 until array.length()) {
+                val o = array.getJSONObject(i)
+                messages.add(Message(o.getString("id"), o.getString("content"), o.getBoolean("isUser")))
+            }
+            messageAdapter.notifyDataSetChanged()
+        }.onFailure { Log.e(TAG, "Could not load chat", it) }
+    }
+
+    /** Load the last used model without asking again */
+    private suspend fun restoreModel() {
+        val state = engine.state.first {
+            it is InferenceEngine.State.Initialized ||
+                it is InferenceEngine.State.ModelReady ||
+                it is InferenceEngine.State.Error
+        }
+        if (state is InferenceEngine.State.ModelReady) {
+            showReady()
+            return
+        }
+        val name = prefs.getString(KEY_MODEL, null)
+        val file = name?.let { File(ensureModelsDirectory(), it) }
+        if (name != null && file != null && file.exists()) {
+            try {
+                loadModel(name, file)
+                showReady()
+                return
+            } catch (e: Exception) {
+                Log.e(TAG, "Saved model failed to load", e)
+                prefs.edit().remove(KEY_MODEL).apply()
+                file.delete()
+                engine.cleanUp()
+                userInputEt.hint = "Pick the model again"
+            }
+        }
+        userActionFab.isEnabled = true
+    }
+
+    private fun showReady() {
+        isModelReady = true
+        userInputEt.hint = "Type and send a message!"
+        userInputEt.isEnabled = true
+        userActionFab.setImageResource(R.drawable.outline_send_24)
+        userActionFab.isEnabled = true
+    }
+
+    private val getContent = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        Log.i(TAG, "Selected file uri:\n $uri")
+        uri?.let { handleSelectedModel(it) }
+    }
+
+    /**
+     * Handles the file Uri from [getContent] result
+     */
+    private fun handleSelectedModel(uri: Uri) {
+        userActionFab.isEnabled = false
+        userInputEt.hint = "Parsing GGUF..."
+        ggufTv.text = "Parsing metadata from selected file \n$uri"
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            Log.i(TAG, "Parsing GGUF metadata...")
+            contentResolver.openInputStream(uri)?.use {
+                GgufMetadataReader.create().readStructuredMetadata(it)
+            }?.let { metadata ->
+                Log.i(TAG, "GGUF parsed: \n$metadata")
+                withContext(Dispatchers.Main) {
+                    ggufTv.text = metadata.toString()
+                }
+
+                val modelName = metadata.filename() + FILE_EXTENSION_GGUF
+                contentResolver.openInputStream(uri)?.use { input ->
+                    ensureModelFile(modelName, input)
+                }?.let { modelFile ->
+                    loadModel(modelName, modelFile)
+                    prefs.edit().putString(KEY_MODEL, modelName).apply()
+                    withContext(Dispatchers.Main) { showReady() }
+                }
+            }
+        }
+    }
+
+    /**
+     * Prepare the model file within app's private storage
+     */
+    private suspend fun ensureModelFile(modelName: String, input: InputStream) =
+        withContext(Dispatchers.IO) {
+            File(ensureModelsDirectory(), modelName).also { file ->
+                if (!file.exists()) {
+                    Log.i(TAG, "Start copying file to $modelName")
+                    withContext(Dispatchers.Main) {
+                        userInputEt.hint = "Copying file..."
+                    }
+                    // Copy to a temp file so a half-finished copy is never used
+                    val tmp = File(file.path + ".tmp")
+                    FileOutputStream(tmp).use { input.copyTo(it) }
+                    check(tmp.renameTo(file)) { "Could not save model" }
+                    Log.i(TAG, "Finished copying file to $modelName")
+                } else {
+                    Log.i(TAG, "File already exists $modelName")
+                }
+            }
+        }
+
+    /**
+     * Load the model file from the app private storage
+     */
+    private suspend fun loadModel(modelName: String, modelFile: File) =
+        withContext(Dispatchers.IO) {
+            Log.i(TAG, "Loading model $modelName")
+            withContext(Dispatchers.Main) {
+                userInputEt.hint = "Loading model..."
+            }
+            engine.loadModel(modelFile.path)
+            // NEW: Jarvis personality
+            engine.setSystemPrompt(SYSTEM_PROMPT)
+        }
+
+    /**
+     * Validate and send the user message into [InferenceEngine]
+     */
+    private fun handleUserInput() {
+        userInputEt.text.toString().also { userMsg ->
+            if (userMsg.isEmpty()) {
+                Toast.makeText(this, "Input message is empty!", Toast.LENGTH_SHORT).show()
+            } else {
+                userInputEt.text = null
+                userInputEt.isEnabled = false
+                userActionFab.isEnabled = false
+
+                messages.add(Message(UUID.randomUUID().toString(), userMsg, true))
+                lastAssistantMsg.clear()
+                messages.add(Message(UUID.randomUUID().toString(), lastAssistantMsg.toString(), false))
+                messageAdapter.notifyItemRangeInserted(messages.size - 2, 2)
+                saveChat()
+
+                orb.setSpeaking(true)
+                generationJob = lifecycleScope.launch(Dispatchers.Default) {
+                    engine.sendUserPrompt(userMsg)
+                        .onCompletion {
+                            withContext(NonCancellable + Dispatchers.Main) {
+                                saveChat()
+                                orb.setSpeaking(false)
+                                userInputEt.isEnabled = true
+                                userActionFab.isEnabled = true
+                            }
+                        }.collect { token ->
+                            withContext(Dispatchers.Main) {
+                                val messageCount = messages.size
+                                check(messageCount > 0 && !messages[messageCount - 1].isUser)
+
+                                messages.removeAt(messageCount - 1).copy(
+                                    content = lastAssistantMsg.append(token).toString()
+                                ).let { messages.add(it) }
+
+                                messageAdapter.notifyItemChanged(messages.size - 1)
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    /**
+     * Create the `models` directory if not exist.
+     */
+    private fun ensureModelsDirectory() =
+        File(filesDir, DIRECTORY_MODELS).also {
+            if (it.exists() && !it.isDirectory) { it.delete() }
+            if (!it.exists()) { it.mkdir() }
+        }
+
+    override fun onStop() {
+        orb.setSpeaking(false)
+        generationJob?.cancel()
+        saveChat()
+        super.onStop()
+    }
+
+    // The engine is not destroyed here, so it survives the screen being recreated
+
+    companion object {
+        private val TAG = MainActivity::class.java.simpleName
+
+        private const val DIRECTORY_MODELS = "models"
+        private const val FILE_EXTENSION_GGUF = ".gguf"
+        private const val KEY_MODEL = "model_name"
+
+        // NEW: Jarvis personality prompt
+        private const val SYSTEM_PROMPT =
+            "You are Happy, a smart, calm personal assistant like Jarvis. " +
+            "You are friendly and a little witty. You love anime. " +
+            "Keep answers short, one to three sentences."
+    }
+}
+
+fun GgufMetadata.filename() = when {
+    basic.name != null -> {
+        basic.name?.let { name ->
+            basic.sizeLabel?.let { size ->
+                "$name-$size"
+            } ?: name
+        }
+    }
+    architecture?.architecture != null -> {
+        architecture?.architecture?.let { arch ->
+            basic.uuid?.let { uuid ->
+                "$arch-$uuid"
+            } ?: "$arch-${System.currentTimeMillis()}"
+        }
+    }
+    else -> {
+        "model-${System.currentTimeMillis().toHexString()}"
     }
 }
