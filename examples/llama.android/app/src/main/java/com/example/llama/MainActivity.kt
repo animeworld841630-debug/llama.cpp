@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var isModelReady = false
     private var isBusy = true
     private var currentModel: String? = null
+    private var needsContext = true
     private val messages = mutableListOf<Message>()
     private val lastAssistantMsg = StringBuilder()
     private val messageAdapter = MessageAdapter(messages)
@@ -323,6 +324,7 @@ class MainActivity : AppCompatActivity() {
                 userInputEt.hint = "Loading model..."
             }
             unload()
+            needsContext = true
             engine.loadModel(modelFile.path)
             // Gemma has no system role, so skip the personality prompt for it
             if (!modelFile.name.contains("gemma", ignoreCase = true)) {
@@ -342,6 +344,16 @@ class MainActivity : AppCompatActivity() {
                 userInputEt.isEnabled = false
                 userActionFab.isEnabled = false
 
+                // After a model loads, remind it of the last few saved messages
+                val history = if (needsContext) {
+                    needsContext = false
+                    messages.takeLast(8).joinToString("\n") {
+                        (if (it.isUser) "User: " else "Happy: ") + it.content
+                    }
+                } else ""
+                val prompt = if (history.isBlank()) userMsg
+                else "Our earlier chat:\n$history\n\nNew message: $userMsg"
+
                 messages.add(Message(UUID.randomUUID().toString(), userMsg, true))
                 lastAssistantMsg.clear()
                 messages.add(Message(UUID.randomUUID().toString(), lastAssistantMsg.toString(), false))
@@ -350,7 +362,7 @@ class MainActivity : AppCompatActivity() {
 
                 orb.setSpeaking(true)
                 generationJob = lifecycleScope.launch(Dispatchers.Default) {
-                    engine.sendUserPrompt(userMsg)
+                    engine.sendUserPrompt(prompt)
                         .onCompletion {
                             withContext(NonCancellable + Dispatchers.Main) {
                                 saveChat()
@@ -396,8 +408,7 @@ class MainActivity : AppCompatActivity() {
         private const val FILE_EXTENSION_GGUF = ".gguf"
         private const val KEY_MODEL = "model_name"
 
-        private const val SYSTEM_PROMPT =
-            "You are Happy, a smart, calm personal assistant like Jarvis. " "You are friendly and a little witty. You love anime. " "Keep answers short, one to three sentences."
+        private const val SYSTEM_PROMPT = "You are Happy, a smart, calm personal assistant like Jarvis. You are friendly and a little witty. You love anime. Keep answers short, one to three sentences."
     }
 }
 
