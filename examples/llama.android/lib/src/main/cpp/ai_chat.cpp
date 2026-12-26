@@ -246,7 +246,6 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_benchModel(JNIEnv *env, jobject
     return env->NewStringUTF(result.str().c_str());
 }
 
-
 /**
  * Completion loop's long-term states:
  * - chat management
@@ -284,6 +283,11 @@ static void shift_context() {
     llama_memory_seq_add(llama_get_memory(g_context), 0, system_prompt_position + n_discard, current_position, -n_discard);
     current_position -= n_discard;
     LOGi("%s: Context shifting done! Current position: %d", __func__, current_position);
+}
+
+static bool is_gemma() {
+    const char *t = llama_model_chat_template(g_model, nullptr);
+    return t && std::string(t).find("<start_of_turn>") != std::string::npos;
 }
 
 static std::string chat_add_and_format(const std::string &role, const std::string &content) {
@@ -415,15 +419,20 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processUserPrompt(
     LOGd("%s: User prompt received: \n%s", __func__, user_prompt);
     std::string formatted_user_prompt(user_prompt);
 
-    // Format user prompt if applicable
-    const bool has_chat_template = common_chat_templates_was_explicit(g_chat_templates.get());
-    if (has_chat_template) {
+    // Format user prompt if applicable (Gemma gets its own turn markers)
+    const bool gemma = is_gemma();
+    const bool has_chat_template = !gemma && common_chat_templates_was_explicit(g_chat_templates.get());
+    if (gemma) {
+        formatted_user_prompt = std::string(current_position == 0 ? "" : "\n") +
+                "<start_of_turn>user\n" + user_prompt + "<end_of_turn>\n<start_of_turn>model\n";
+    } else if (has_chat_template) {
         formatted_user_prompt = chat_add_and_format(ROLE_USER, user_prompt);
     }
     env->ReleaseStringUTFChars(juser_prompt, user_prompt);
 
     // Decode formatted user prompts
-    auto user_tokens = common_tokenize(g_context, formatted_user_prompt, has_chat_template, has_chat_template);
+    auto user_tokens = common_tokenize(g_context, formatted_user_prompt,
+            gemma ? current_position == 0 : has_chat_template, gemma || has_chat_template);
     for (auto id: user_tokens) {
         LOGv("token: `%s`\t -> `%d`", common_token_to_piece(g_context, id).c_str(), id);
     }
@@ -519,7 +528,7 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_generateNextToken(
     // Stop if next token is EOG
     if (llama_vocab_is_eog(llama_model_get_vocab(g_model), new_token_id)) {
         LOGd("id: %d,\tIS EOG!\nSTOP.", new_token_id);
-        chat_add_and_format(ROLE_ASSISTANT, assistant_ss.str());
+        if (!is_gemma()) chat_add_and_format(ROLE_ASSISTANT, assistant_ss.str());
         return nullptr;
     }
 
@@ -541,7 +550,6 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_generateNextToken(
     }
     return result;
 }
-
 
 extern "C"
 JNIEXPORT void JNICALL
