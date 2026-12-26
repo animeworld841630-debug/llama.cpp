@@ -205,7 +205,7 @@ class MainActivity : AppCompatActivity() {
             .sorted()
         val labels = names.map {
             val label = it.removeSuffix(FILE_EXTENSION_GGUF)
-            if (it == currentModel && isModelReady) "✓ $label" else label
+            if (it == currentModel && isModelReady) "✓ " + label else label
         } + "+ Add new model"
 
         AlertDialog.Builder(this)
@@ -277,7 +277,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Each model has its own chat file */
-    private fun chatFile() = currentModel?.let { File(filesDir, "chat_$it.json") }
+    private fun chatFile() = currentModel?.let { File(filesDir, "chat_" + it + ".json") }
 
     private fun saveChat() {
         val target = chatFile() ?: return
@@ -345,17 +345,17 @@ class MainActivity : AppCompatActivity() {
     private val getContent = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        Log.i(TAG, "Selected file uri:\n $uri")
+        Log.i(TAG, "Selected file uri: " + uri)
         uri?.let { handleSelectedModel(it) }
     }
 
     /**
-     * Handles the file Uri from [getContent] result
+     * Handles the file Uri from getContent result
      */
     private fun handleSelectedModel(uri: Uri) {
         startLoading()
         userInputEt.hint = "Parsing GGUF..."
-        ggufTv.text = "Parsing metadata from selected file \n$uri"
+        ggufTv.text = "Parsing metadata from selected file"
 
         lifecycleScope.launch {
             try {
@@ -383,11 +383,10 @@ class MainActivity : AppCompatActivity() {
     /**
      * Prepare the model file within app's private storage
      */
-    private suspend fun ensureModelFile(modelName: String, input: InputStream) =
+    private suspend fun ensureModelFile(modelName: String, input: InputStream): File =
         withContext(Dispatchers.IO) {
             File(ensureModelsDirectory(), modelName).also { file ->
                 if (!file.exists()) {
-                    Log.i(TAG, "Start copying file to $modelName")
                     withContext(Dispatchers.Main) {
                         userInputEt.hint = "Copying file..."
                     }
@@ -395,9 +394,6 @@ class MainActivity : AppCompatActivity() {
                     val tmp = File(file.path + ".tmp")
                     FileOutputStream(tmp).use { input.copyTo(it) }
                     check(tmp.renameTo(file)) { "Could not save model" }
-                    Log.i(TAG, "Finished copying file to $modelName")
-                } else {
-                    Log.i(TAG, "File already exists $modelName")
                 }
             }
         }
@@ -413,9 +409,8 @@ class MainActivity : AppCompatActivity() {
     /**
      * Load the model file from the app private storage
      */
-    private suspend fun loadModel(modelFile: File) =
+    private suspend fun loadModel(modelFile: File) {
         withContext(Dispatchers.IO) {
-            Log.i(TAG, "Loading model ${modelFile.name}")
             withContext(Dispatchers.Main) {
                 userInputEt.hint = "Loading model..."
             }
@@ -427,10 +422,11 @@ class MainActivity : AppCompatActivity() {
                 engine.setSystemPrompt(SYSTEM_PROMPT)
             }
         }
+    }
 
     /**
      * Phone control. Returns true if the text was a command.
-     * Commands: next, back, home, recents, scroll up, scroll down, open <app name>
+     * Commands: next, back, home, recents, scroll up, scroll down, open app name
      * When instant is true (spoken), there is no five second wait.
      */
     private fun runCommand(text: String, instant: Boolean = false): Boolean {
@@ -484,7 +480,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Validate and send the user message into [InferenceEngine]
+     * Validate and send the user message into InferenceEngine
      */
     private fun handleUserInput() {
         val typed = userInputEt.text.toString().trim().lowercase()
@@ -510,7 +506,7 @@ class MainActivity : AppCompatActivity() {
                     "Instruction: you are Happy, a calm assistant like Jarvis. Always call me sir. Keep answers short.\n\n"
                 } else ""
                 val prompt = if (history.isBlank()) sirNote + userMsg
-                else sirNote + "Our earlier chat:\n$history\n\nNew message: $userMsg"
+                else sirNote + "Our earlier chat:\n" + history + "\n\nNew message: " + userMsg
 
                 messages.add(Message(UUID.randomUUID().toString(), userMsg, true))
                 lastAssistantMsg.clear()
@@ -519,4 +515,64 @@ class MainActivity : AppCompatActivity() {
                 saveChat()
 
                 orb.setSpeaking(true)
-                generationJob = lifecycleScope.la
+                generationJob = lifecycleScope.launch(Dispatchers.Default) {
+                    engine.sendUserPrompt(prompt)
+                        .onCompletion {
+                            withContext(NonCancellable + Dispatchers.Main) {
+                                saveChat()
+                                orb.setSpeaking(false)
+                                userInputEt.isEnabled = true
+                                userActionFab.isEnabled = true
+                            }
+                        }.collect { token ->
+                            withContext(Dispatchers.Main) {
+                                val last = messages.size - 1
+                                check(last >= 0 && !messages[last].isUser)
+                                messages[last] = messages[last].copy(
+                                    content = lastAssistantMsg.append(token).toString()
+                                )
+                                messageAdapter.notifyItemChanged(last)
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    /**
+     * Create the models directory if not exist.
+     */
+    private fun ensureModelsDirectory() =
+        File(filesDir, DIRECTORY_MODELS).also {
+            if (it.exists() && !it.isDirectory) { it.delete() }
+            if (!it.exists()) { it.mkdir() }
+        }
+
+    override fun onStop() {
+        orb.setSpeaking(false)
+        generationJob?.cancel()
+        saveChat()
+        super.onStop()
+    }
+
+    companion object {
+        private val TAG = MainActivity::class.java.simpleName
+
+        private const val DIRECTORY_MODELS = "models"
+        private const val FILE_EXTENSION_GGUF = ".gguf"
+        private const val KEY_MODEL = "model_name"
+        private const val SYSTEM_PROMPT =
+            "You are Happy, a calm assistant like Jarvis. " +
+            "Always call me sir. Keep answers short."
+    }
+}
+
+fun GgufMetadata.filename(): String {
+    val name = basic.name
+    if (name != null) {
+        val size = basic.sizeLabel
+        return if (size != null) name + "-" + size else name
+    }
+    val arch = architecture?.architecture ?: "model"
+    return arch + "-" + System.currentTimeMillis().toString()
+}
