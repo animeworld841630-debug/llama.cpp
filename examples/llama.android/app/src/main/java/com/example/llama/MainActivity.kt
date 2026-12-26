@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -51,21 +52,20 @@ class MainActivity : AppCompatActivity() {
 
     // Conversation states
     private var isModelReady = false
+    private var isBusy = true
+    private var currentModel: String? = null
     private val messages = mutableListOf<Message>()
     private val lastAssistantMsg = StringBuilder()
     private val messageAdapter = MessageAdapter(messages)
 
     private val prefs by lazy { getSharedPreferences("happy", Context.MODE_PRIVATE) }
-    private val chatFile by lazy { File(filesDir, "chat.json") }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
-        // View model boilerplate and state management is out of this basic sample's scope
         onBackPressedDispatcher.addCallback { Log.w(TAG, "Ignore back press for simplicity") }
 
-        // Find views
         ggufTv = findViewById(R.id.gguf)
         messagesRv = findViewById(R.id.messages)
         messagesRv.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
@@ -73,11 +73,12 @@ class MainActivity : AppCompatActivity() {
         userInputEt = findViewById(R.id.user_input)
         userActionFab = findViewById(R.id.fab)
         orb = findViewById(R.id.orb)
+        findViewById<TextView>(R.id.models).setOnClickListener { showModels() }
 
+        currentModel = prefs.getString(KEY_MODEL, null)
         loadChat()
         enableCopy()
 
-        // Wait until we know whether a saved model exists
         userActionFab.isEnabled = false
         lifecycleScope.launch {
             engine = withContext(Dispatchers.Default) {
@@ -86,7 +87,6 @@ class MainActivity : AppCompatActivity() {
             restoreModel()
         }
 
-        // Upon CTA button tapped
         userActionFab.setOnClickListener {
             if (isModelReady) {
                 handleUserInput()
@@ -94,6 +94,69 @@ class MainActivity : AppCompatActivity() {
                 getContent.launch(arrayOf("*/*"))
             }
         }
+    }
+
+    /** List the downloaded models and switch to the one tapped */
+    private fun showModels() {
+        if (isBusy || generationJob?.isActive == true) {
+            Toast.makeText(this, "Please wait", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val names = ensureModelsDirectory().listFiles().orEmpty()
+            .map { it.name }
+            .filter { it.endsWith(FILE_EXTENSION_GGUF) }
+            .sorted()
+        val labels = names.map {
+            val label = it.removeSuffix(FILE_EXTENSION_GGUF)
+            if (it == currentModel && isModelReady) "✓ $label" else label
+        } + "+ Add new model"
+
+        AlertDialog.Builder(this)
+            .setTitle("Models")
+            .setItems(labels.toTypedArray()) { _, i ->
+                if (i == names.size) {
+                    getContent.launch(arrayOf("*/*"))
+                } else if (names[i] != currentModel || !isModelReady) {
+                    switchModel(names[i])
+                }
+            }
+            .show()
+    }
+
+    private fun switchModel(name: String) {
+        startLoading()
+        lifecycleScope.launch {
+            try {
+                loadModel(File(ensureModelsDirectory(), name))
+                useModel(name)
+                showReady()
+            } catch (e: Exception) {
+                loadFailed(e)
+            }
+        }
+    }
+
+    /** Remember this model and show its own chat */
+    private fun useModel(name: String) {
+        currentModel = name
+        prefs.edit().putString(KEY_MODEL, name).apply()
+        loadChat()
+    }
+
+    private fun startLoading() {
+        isBusy = true
+        isModelReady = false
+        userInputEt.isEnabled = false
+        userActionFab.isEnabled = false
+    }
+
+    private suspend fun loadFailed(e: Exception) {
+        Log.e(TAG, "Model failed to load", e)
+        unload()
+        isBusy = false
+        userInputEt.hint = "Couldn't load. Try another model"
+        userActionFab.setImageResource(R.drawable.outline_folder_open_24)
+        userActionFab.isEnabled = true
     }
 
     /** Long-press any message to copy it */
@@ -116,26 +179,36 @@ class MainActivity : AppCompatActivity() {
             })
     }
 
+    /** Each model has its own chat file */
+    private fun chatFile() = currentModel?.let { File(filesDir, "chat_$it.json") }
+
     private fun saveChat() {
+        val target = chatFile() ?: return
         val array = JSONArray()
         messages.forEach {
             array.put(JSONObject().put("id", it.id).put("content", it.content).put("isUser", it.isUser))
         }
         val tmp = File(filesDir, "chat.tmp")
         tmp.writeText(array.toString())
-        tmp.renameTo(chatFile)
+        tmp.renameTo(target)
     }
 
     private fun loadChat() {
-        if (!chatFile.exists()) return
-        runCatching {
-            val array = JSONArray(chatFile.readText())
-            for (i in 0 until array.length()) {
-                val o = array.getJSONObject(i)
-                messages.add(Message(o.getString("id"), o.getString("content"), o.getBoolean("isUser")))
+        messages.clear()
+        chatFile()?.let { file ->
+            val old = File(filesDir, "chat.json")
+            if (old.exists() && !file.exists()) old.renameTo(file)
+            if (file.exists()) {
+                runCatching {
+                    val array = JSONArray(file.readText())
+                    for (i in 0 until array.length()) {
+                        val o = array.getJSONObject(i)
+                        messages.add(Message(o.getString("id"), o.getString("content"), o.getBoolean("isUser")))
+                    }
+                }.onFailure { Log.e(TAG, "Could not load chat", it) }
             }
-            messageAdapter.notifyDataSetChanged()
-        }.onFailure { Log.e(TAG, "Could not load chat", it) }
+        }
+        messageAdapter.notifyDataSetChanged()
     }
 
     /** Load the last used model without asking again */
@@ -149,25 +222,22 @@ class MainActivity : AppCompatActivity() {
             showReady()
             return
         }
-        val name = prefs.getString(KEY_MODEL, null)
-        val file = name?.let { File(ensureModelsDirectory(), it) }
-        if (name != null && file != null && file.exists()) {
+        val file = currentModel?.let { File(ensureModelsDirectory(), it) }
+        if (file != null && file.exists()) {
             try {
-                loadModel(name, file)
+                loadModel(file)
                 showReady()
-                return
             } catch (e: Exception) {
-                Log.e(TAG, "Saved model failed to load", e)
-                prefs.edit().remove(KEY_MODEL).apply()
-                file.delete()
-                engine.cleanUp()
-                userInputEt.hint = "Pick the model again"
+                loadFailed(e)
             }
+            return
         }
+        isBusy = false
         userActionFab.isEnabled = true
     }
 
     private fun showReady() {
+        isBusy = false
         isModelReady = true
         userInputEt.hint = "Type and send a message!"
         userInputEt.isEnabled = true
@@ -186,28 +256,29 @@ class MainActivity : AppCompatActivity() {
      * Handles the file Uri from [getContent] result
      */
     private fun handleSelectedModel(uri: Uri) {
-        userActionFab.isEnabled = false
+        startLoading()
         userInputEt.hint = "Parsing GGUF..."
         ggufTv.text = "Parsing metadata from selected file \n$uri"
 
-        lifecycleScope.launch(Dispatchers.IO) {
-            Log.i(TAG, "Parsing GGUF metadata...")
-            contentResolver.openInputStream(uri)?.use {
-                GgufMetadataReader.create().readStructuredMetadata(it)
-            }?.let { metadata ->
-                Log.i(TAG, "GGUF parsed: \n$metadata")
-                withContext(Dispatchers.Main) {
-                    ggufTv.text = metadata.toString()
+        lifecycleScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val metadata = checkNotNull(contentResolver.openInputStream(uri)?.use {
+                        GgufMetadataReader.create().readStructuredMetadata(it)
+                    })
+                    withContext(Dispatchers.Main) {
+                        ggufTv.text = metadata.toString()
+                    }
+                    val modelName = metadata.filename() + FILE_EXTENSION_GGUF
+                    checkNotNull(contentResolver.openInputStream(uri)?.use { input ->
+                        ensureModelFile(modelName, input)
+                    })
                 }
-
-                val modelName = metadata.filename() + FILE_EXTENSION_GGUF
-                contentResolver.openInputStream(uri)?.use { input ->
-                    ensureModelFile(modelName, input)
-                }?.let { modelFile ->
-                    loadModel(modelName, modelFile)
-                    prefs.edit().putString(KEY_MODEL, modelName).apply()
-                    withContext(Dispatchers.Main) { showReady() }
-                }
+                loadModel(file)
+                useModel(file.name)
+                showReady()
+            } catch (e: Exception) {
+                loadFailed(e)
             }
         }
     }
@@ -234,17 +305,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    /** Free the loaded model, if there is one */
+    private suspend fun unload() = withContext(Dispatchers.IO) {
+        val state = engine.state.value
+        if (state is InferenceEngine.State.ModelReady || state is InferenceEngine.State.Error) {
+            engine.cleanUp()
+        }
+    }
+
     /**
      * Load the model file from the app private storage
      */
-    private suspend fun loadModel(modelName: String, modelFile: File) =
+    private suspend fun loadModel(modelFile: File) =
         withContext(Dispatchers.IO) {
-            Log.i(TAG, "Loading model $modelName")
+            Log.i(TAG, "Loading model ${modelFile.name}")
             withContext(Dispatchers.Main) {
                 userInputEt.hint = "Loading model..."
             }
+            unload()
             engine.loadModel(modelFile.path)
-            // NEW: Jarvis personality
             engine.setSystemPrompt(SYSTEM_PROMPT)
         }
 
@@ -318,7 +397,6 @@ class MainActivity : AppCompatActivity() {
         private const val FILE_EXTENSION_GGUF = ".gguf"
         private const val KEY_MODEL = "model_name"
 
-        // NEW: Jarvis personality prompt
         private const val SYSTEM_PROMPT =
             "You are Happy, a smart, calm personal assistant like Jarvis. " +
             "You are friendly and a little witty. You love anime. " +
