@@ -1,12 +1,17 @@
 package com.example.llama
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.Log
 import android.view.View
 import android.widget.EditText
@@ -17,6 +22,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -51,6 +58,9 @@ class MainActivity : AppCompatActivity() {
     // Arm AI Chat inference engine
     private lateinit var engine: InferenceEngine
     private var generationJob: Job? = null
+
+    // Voice input
+    private var recognizer: SpeechRecognizer? = null
 
     // Conversation states
     private var isModelReady = false
@@ -92,11 +102,95 @@ class MainActivity : AppCompatActivity() {
 
         userActionFab.setOnClickListener {
             if (isModelReady) {
-                handleUserInput()
+                if (userInputEt.text.isNullOrBlank()) {
+                    startListening()
+                } else {
+                    handleUserInput()
+                }
             } else {
                 getContent.launch(arrayOf("*/*"))
             }
         }
+    }
+
+    /** Listen to the microphone once and turn speech into text */
+    private fun startListening() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 7)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this, "Speech recognition is not available", Toast.LENGTH_LONG).show()
+            return
+        }
+        recognizer?.destroy()
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { sr ->
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    Toast.makeText(this@MainActivity, "Listening...", Toast.LENGTH_SHORT).show()
+                    orb.setSpeaking(true)
+                }
+
+                override fun onResults(results: Bundle?) {
+                    orb.setSpeaking(false)
+                    val said = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        ?.lowercase()
+                        .orEmpty()
+                    if (said.isEmpty()) return
+                    if (said.startsWith("happy ")) {
+                        val command = said.removePrefix("happy ").trim()
+                        if (!runCommand(command, instant = true)) {
+                            userInputEt.setText(command)
+                            handleUserInput()
+                        }
+                    } else {
+                        userInputEt.setText(said)
+                        handleUserInput()
+                    }
+                }
+
+                override fun onError(error: Int) {
+                    orb.setSpeaking(false)
+                    Toast.makeText(this@MainActivity, "Didn't catch that", Toast.LENGTH_SHORT).show()
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            sr.startListening(intent)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 7 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            startListening()
+        }
+    }
+
+    override fun onDestroy() {
+        recognizer?.destroy()
+        super.onDestroy()
     }
 
     /** List the downloaded models and switch to the one tapped */
@@ -242,7 +336,7 @@ class MainActivity : AppCompatActivity() {
     private fun showReady() {
         isBusy = false
         isModelReady = true
-        userInputEt.hint = "Type and send a message!"
+        userInputEt.hint = "Type, or tap send to talk"
         userInputEt.isEnabled = true
         userActionFab.setImageResource(R.drawable.outline_send_24)
         userActionFab.isEnabled = true
@@ -337,8 +431,9 @@ class MainActivity : AppCompatActivity() {
     /**
      * Phone control. Returns true if the text was a command.
      * Commands: next, back, home, recents, scroll up, scroll down, open <app name>
+     * When instant is true (spoken), there is no five second wait.
      */
-    private fun runCommand(text: String): Boolean {
+    private fun runCommand(text: String, instant: Boolean = false): Boolean {
         val isCommand = text == "next" || text == "back" || text == "home" ||
             text == "recents" || text == "scroll up" || text == "scroll down" ||
             text.startsWith("open ")
@@ -357,8 +452,7 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        Toast.makeText(this, "Doing it in 5 seconds", Toast.LENGTH_SHORT).show()
-        Handler(mainLooper).postDelayed({
+        val action = Runnable {
             when (text) {
                 "next", "scroll down" -> service.swipeUp()
                 "scroll up" -> service.swipeDown()
@@ -366,7 +460,13 @@ class MainActivity : AppCompatActivity() {
                 "home" -> service.goHome()
                 "recents" -> service.openRecents()
             }
-        }, 5000)
+        }
+        if (instant) {
+            action.run()
+        } else {
+            Toast.makeText(this, "Doing it in 5 seconds", Toast.LENGTH_SHORT).show()
+            Handler(mainLooper).postDelayed(action, 5000)
+        }
         return true
     }
 
@@ -419,73 +519,4 @@ class MainActivity : AppCompatActivity() {
                 saveChat()
 
                 orb.setSpeaking(true)
-                generationJob = lifecycleScope.launch(Dispatchers.Default) {
-                    engine.sendUserPrompt(prompt)
-                        .onCompletion {
-                            withContext(NonCancellable + Dispatchers.Main) {
-                                saveChat()
-                                orb.setSpeaking(false)
-                                userInputEt.isEnabled = true
-                                userActionFab.isEnabled = true
-                            }
-                        }.collect { token ->
-                            withContext(Dispatchers.Main) {
-                                val messageCount = messages.size
-                                check(messageCount > 0 && !messages[messageCount - 1].isUser)
-
-                                messages.removeAt(messageCount - 1).copy(
-                                    content = lastAssistantMsg.append(token).toString()
-                                ).let { messages.add(it) }
-
-                                messageAdapter.notifyItemChanged(messages.size - 1)
-                            }
-                        }
-                }
-            }
-        }
-    }
-
-    /**
-     * Create the `models` directory if not exist.
-     */
-    private fun ensureModelsDirectory() =
-        File(filesDir, DIRECTORY_MODELS).also {
-            if (it.exists() && !it.isDirectory) { it.delete() }
-            if (!it.exists()) { it.mkdir() }
-        }
-
-    override fun onStop() {
-        saveChat()
-        super.onStop()
-    }
-
-    companion object {
-        private val TAG = MainActivity::class.java.simpleName
-
-        private const val DIRECTORY_MODELS = "models"
-        private const val FILE_EXTENSION_GGUF = ".gguf"
-        private const val KEY_MODEL = "model_name"
-
-        private const val SYSTEM_PROMPT = "You are Happy, a calm, witty assistant like Jarvis. Always call the user sir. You love anime. Keep answers to one to three sentences."
-    }
-}
-
-fun GgufMetadata.filename() = when {
-    basic.name != null -> {
-        basic.name?.let { name ->
-            basic.sizeLabel?.let { size ->
-                "$name-$size"
-            } ?: name
-        }
-    }
-    architecture?.architecture != null -> {
-        architecture?.architecture?.let { arch ->
-            basic.uuid?.let { uuid ->
-                "$arch-$uuid"
-            } ?: "$arch-${System.currentTimeMillis()}"
-        }
-    }
-    else -> {
-        "model-${System.currentTimeMillis().toHexString()}"
-    }
-}
+                generationJob = lifecycleScope.la
