@@ -242,6 +242,8 @@ class MainActivity : AppCompatActivity() {
                 userInputEt.hint = "Loading model..."
             }
             engine.loadModel(modelFile.path)
+            // NEW: Jarvis personality
+            engine.setSystemPrompt(SYSTEM_PROMPT)
         }
 
     /**
@@ -310,6 +312,12 @@ class MainActivity : AppCompatActivity() {
         private const val DIRECTORY_MODELS = "models"
         private const val FILE_EXTENSION_GGUF = ".gguf"
         private const val KEY_MODEL = "model_name"
+
+        // NEW: Jarvis personality prompt
+        private const val SYSTEM_PROMPT =
+            "You are Happy, a smart, calm personal assistant like Jarvis. " +
+            "You are friendly and a little witty. You love anime. " +
+            "Keep answers short, one to three sentences."
     }
 }
 
