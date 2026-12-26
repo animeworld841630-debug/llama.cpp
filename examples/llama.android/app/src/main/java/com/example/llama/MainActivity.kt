@@ -3,6 +3,7 @@ package com.example.llama
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -327,37 +328,68 @@ class MainActivity : AppCompatActivity() {
             unload()
             needsContext = true
             engine.loadModel(modelFile.path)
-            // Gemma has no system role, so skip the personality prompt for it
+            // Gemma has no system role, so its instruction goes inside each message instead
             if (!modelFile.name.contains("gemma", ignoreCase = true)) {
                 engine.setSystemPrompt(SYSTEM_PROMPT)
             }
         }
 
     /**
-     * Phone control: run "next" (swipe up) or "back" after 5 seconds
+     * Phone control. Returns true if the text was a command.
+     * Commands: next, back, home, recents, scroll up, scroll down, open <app name>
      */
-    private fun runCommand(command: String) {
+    private fun runCommand(text: String): Boolean {
+        val isCommand = text == "next" || text == "back" || text == "home" ||
+            text == "recents" || text == "scroll up" || text == "scroll down" ||
+            text.startsWith("open ")
+        if (!isCommand) return false
+
         val service = HappyControlService.instance
         if (service == null) {
-            Toast.makeText(this, "Turn on Happy AI in Accessibility", Toast.LENGTH_LONG).show()
-            return
+            Toast.makeText(this, "Turn on Happy AI in Settings, Accessibility", Toast.LENGTH_LONG).show()
+            return true
         }
         userInputEt.text = null
+
+        if (text.startsWith("open ")) {
+            val ok = openApp(text.removePrefix("open ").trim())
+            if (!ok) Toast.makeText(this, "App not found", Toast.LENGTH_SHORT).show()
+            return true
+        }
+
         Toast.makeText(this, "Doing it in 5 seconds", Toast.LENGTH_SHORT).show()
         Handler(mainLooper).postDelayed({
-            if (command == "next") service.swipeUp() else service.goBack()
+            when (text) {
+                "next", "scroll down" -> service.swipeUp()
+                "scroll up" -> service.swipeDown()
+                "back" -> service.goBack()
+                "home" -> service.goHome()
+                "recents" -> service.openRecents()
+            }
         }, 5000)
+        return true
+    }
+
+    /** Find an installed app by name and launch it */
+    private fun openApp(name: String): Boolean {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(launcher, 0)
+        val match = apps.firstOrNull {
+            it.loadLabel(packageManager).toString().lowercase().contains(name)
+        } ?: return false
+        val intent = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        return true
     }
 
     /**
      * Validate and send the user message into [InferenceEngine]
      */
     private fun handleUserInput() {
-        val command = userInputEt.text.toString().trim().lowercase()
-        if (command == "next" || command == "back") {
-            runCommand(command)
-            return
-        }
+        val typed = userInputEt.text.toString().trim().lowercase()
+        if (runCommand(typed)) return
+
         userInputEt.text.toString().also { userMsg ->
             if (userMsg.isEmpty()) {
                 Toast.makeText(this, "Input message is empty!", Toast.LENGTH_SHORT).show()
@@ -373,8 +405,12 @@ class MainActivity : AppCompatActivity() {
                         (if (it.isUser) "User: " else "Happy: ") + it.content
                     }
                 } else ""
-                val prompt = if (history.isBlank()) userMsg
-                else "Our earlier chat:\n$history\n\nNew message: $userMsg"
+                // Gemma has no system role, so give it the instruction inside the message
+                val sirNote = if (currentModel?.contains("gemma", ignoreCase = true) == true) {
+                    "Instruction: you are Happy, a calm assistant like Jarvis. Always call me sir. Keep answers short.\n\n"
+                } else ""
+                val prompt = if (history.isBlank()) sirNote + userMsg
+                else sirNote + "Our earlier chat:\n$history\n\nNew message: $userMsg"
 
                 messages.add(Message(UUID.randomUUID().toString(), userMsg, true))
                 lastAssistantMsg.clear()
