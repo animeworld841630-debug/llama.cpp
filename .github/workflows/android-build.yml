@@ -15,6 +15,19 @@ jobs:
       - run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
       - name: Install CMake 3.31.6
         run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "cmake;3.31.6"
+      - name: Download Alan voice
+        run: |
+          mkdir -p examples/llama.android/app/src/main/assets
+          cd examples/llama.android/app/src/main/assets
+          curl -L -o voice.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-alan-medium.tar.bz2
+          tar xjf voice.tar.bz2
+          rm voice.tar.bz2
+          ls -R vits-piper-en_GB-alan-medium | head -20
+      - name: Download sherpa library
+        run: |
+          mkdir -p examples/llama.android/app/libs
+          curl -L -o examples/llama.android/app/libs/sherpa-onnx.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.20/sherpa-onnx-1.12.20.aar
+          ls -la examples/llama.android/app/libs
       - name: Build debug APK
         working-directory: examples/llama.android
         run: |
