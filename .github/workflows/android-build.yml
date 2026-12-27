@@ -22,17 +22,15 @@ jobs:
           curl -L -o voice.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-alan-medium.tar.bz2
           tar xjf voice.tar.bz2
           rm voice.tar.bz2
-          ls -R vits-piper-en_GB-alan-medium | head -20
       - name: Download sherpa library
         run: |
           mkdir -p examples/llama.android/app/libs
           curl -L -o examples/llama.android/app/libs/sherpa-onnx.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.20/sherpa-onnx-1.12.20.aar
-          ls -la examples/llama.android/app/libs
       - name: Build debug APK
         working-directory: examples/llama.android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug > build.log 2>&1 || { grep -A3 -E '^e:|What went wrong' build.log; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: happy-apk
