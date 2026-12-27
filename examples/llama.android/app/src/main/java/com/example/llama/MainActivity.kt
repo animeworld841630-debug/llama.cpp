@@ -1,3 +1,4 @@
+
 package com.example.llama
 
 import android.Manifest
@@ -67,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private var isBusy = true
     private var currentModel: String? = null
     private var needsContext = true
+    private var chatCount = 0
     private val messages = mutableListOf<Message>()
     private val lastAssistantMsg = StringBuilder()
     private val messageAdapter = MessageAdapter(messages)
@@ -101,6 +103,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         userActionFab.setOnClickListener {
+            JarvisVoice.stop()
+            orb.setSpeaking(false)
             if (isModelReady) {
                 if (userInputEt.text.isNullOrBlank()) {
                     startListening()
@@ -416,6 +420,7 @@ class MainActivity : AppCompatActivity() {
             }
             unload()
             needsContext = true
+            chatCount = 0
             engine.loadModel(modelFile.path)
             // Gemma has no system role, so its instruction goes inside each message instead
             if (!modelFile.name.contains("gemma", ignoreCase = true)) {
@@ -494,17 +499,18 @@ class MainActivity : AppCompatActivity() {
                 userInputEt.isEnabled = false
                 userActionFab.isEnabled = false
 
-                // After a model loads, remind it of the last few saved messages
-                val history = if (needsContext) {
-                    needsContext = false
-                    messages.takeLast(8).joinToString("\n") {
-                        (if (it.isUser) "User: " else "Happy: ") + it.content
-                    }
+                val isGemma = currentModel?.contains("gemma", ignoreCase = true) == true
+                // After a model loads, remind it of the last few clean saved messages
+                val history = if (needsContext && !isGemma) {
+                    messages.filter { it.content.isNotBlank() && !it.content.contains("Assistant") }
+                        .takeLast(4)
+                        .joinToString("\n") {
+                            (if (it.isUser) "User: " else "Happy: ") + it.content.take(200)
+                        }
                 } else ""
+                needsContext = false
                 // Gemma has no system role, so give it the instruction inside the message
-                val sirNote = if (currentModel?.contains("gemma", ignoreCase = true) == true) {
-                    "Instruction: you are Happy, a calm assistant like Jarvis. Always call me sir. Keep answers short.\n\n"
-                } else ""
+                val sirNote = if (isGemma) "You are Happy. Call me sir. Answer briefly.\n\n" else ""
                 val prompt = if (history.isBlank()) sirNote + userMsg
                 else sirNote + "Our earlier chat:\n" + history + "\n\nNew message: " + userMsg
 
@@ -520,9 +526,13 @@ class MainActivity : AppCompatActivity() {
                         .onCompletion {
                             withContext(NonCancellable + Dispatchers.Main) {
                                 saveChat()
-                                orb.setSpeaking(false)
+                                JarvisVoice.speak(applicationContext, lastAssistantMsg.toString()) { orb.setSpeaking(it) }
                                 userInputEt.isEnabled = true
                                 userActionFab.isEnabled = true
+                                chatCount++
+                                if (chatCount >= 5 || lastAssistantMsg.isBlank()) {
+                                    currentModel?.let { switchModel(it) }
+                                }
                             }
                         }.collect { token ->
                             withContext(Dispatchers.Main) {
@@ -549,6 +559,7 @@ class MainActivity : AppCompatActivity() {
         }
 
     override fun onStop() {
+        JarvisVoice.stop()
         orb.setSpeaking(false)
         generationJob?.cancel()
         saveChat()
@@ -576,3 +587,4 @@ fun GgufMetadata.filename(): String {
     val arch = architecture?.architecture ?: "model"
     return arch + "-" + System.currentTimeMillis().toString()
 }
+ 
